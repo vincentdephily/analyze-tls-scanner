@@ -1,0 +1,7 @@
+jobs:
+  openshift:
+    history: https://prow.ci.openshift.org/job-history/gs/test-platform-results-public/logs/periodic-ci-openshift-tls-scanner-main-periodic-tls-curves-groups-policy
+    artefact: https://gcs.ci.openshift.org/gcs/test-platform-results-public/logs/periodic-ci-openshift-tls-scanner-main-periodic-tls-curves-groups-policy/{id}/artifacts/periodic-tls-curves-groups-policy/tls-scanner-run/artifacts/tls-scanner/
+  hypershift:
+    history: https://prow.ci.openshift.org/job-history/gs/test-platform-results-public/logs/periodic-ci-openshift-tls-scanner-main-periodic-pqc-readiness-hypershift
+    artefact: https://gcs.ci.openshift.org/gcs/test-platform-results-public/logs/periodic-ci-openshift-tls-scanner-main-periodic-pqc-readiness-hypershift/{id}/artifacts/periodic-pqc-readiness-hypershift/tls-scanner-hypershift-run/artifacts/tls-scanner/guest/
