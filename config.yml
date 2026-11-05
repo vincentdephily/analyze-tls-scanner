@@ -5,3 +5,84 @@ jobs:
   hypershift:
     history: https://prow.ci.openshift.org/job-history/gs/test-platform-results-public/logs/periodic-ci-openshift-tls-scanner-main-periodic-pqc-readiness-hypershift
     artefact: https://gcs.ci.openshift.org/gcs/test-platform-results-public/logs/periodic-ci-openshift-tls-scanner-main-periodic-pqc-readiness-hypershift/{id}/artifacts/periodic-pqc-readiness-hypershift/tls-scanner-hypershift-run/artifacts/tls-scanner/guest/
+
+status:
+# Control plane components
+  openshift-etcd/etcd:
+    links:
+      - https://redhat.atlassian.net/browse/CNTRLPLANE-4423
+      - https://redhat.atlassian.net/browse/CNTRLPLANE-4858
+      - https://github.com/openshift/cluster-etcd-operator/pull/1740
+# Misc components
+  openshift-authentication/oauth-openshift:
+  openshift-catalogd/catalogd-controller-manager:
+    links:
+      - https://redhat.atlassian.net/browse/OPRUN-4644
+      - https://redhat.atlassian.net/browse/OPRUN-4645
+  openshift-cloud-controller-manager-operator/cluster-cloud-controller-manager-operator:
+  openshift-cloud-credential-operator/cloud-credential-operator:
+  openshift-cloud-credential-operator/pod-identity-webhook:
+  openshift-cluster-api/capa-controller-manager:
+  openshift-cluster-api/capi-controller-manager:
+  openshift-cluster-api/capi-controllers:
+  openshift-cluster-api/machine-api-migration:
+  openshift-cluster-api-operator/capi-installer:
+  openshift-cluster-api-operator/capi-operator:
+  openshift-compatibility-requirements-operator/compatibility-requirements-controllers:
+  openshift-dns/dns-default:
+    links:
+      - https://redhat.atlassian.net/browse/NE-2814
+      - https://redhat.atlassian.net/browse/NE-2744
+  openshift-e2e-loki/daemonset/loki-promtail:
+  openshift-insights/daemonset/insights-runtime-extractor:
+  openshift-insights/insights-operator:
+  openshift-kube-apiserver/staticpod/kube-apiserver:
+  openshift-kube-storage-version-migrator-operator/kube-storage-version-migrator-operator:
+  openshift-machine-api/cluster-autoscaler-operator:
+  openshift-machine-api/cluster-baremetal-operator:
+    links:
+      - https://redhat.atlassian.net/browse/METAL-1795
+      - https://redhat.atlassian.net/browse/METAL-1922
+  openshift-machine-config-operator/daemonset/machine-config-daemon:
+  openshift-machine-config-operator/machine-config-controller:
+  openshift-machine-config-operator/staticpod/kube-rbac-proxy-crio:
+  openshift-marketplace/marketplace-operator:
+  openshift-monitoring/daemonset/node-exporter:
+  openshift-monitoring/cluster-monitoring-operator:
+  openshift-monitoring/kube-state-metrics:
+  openshift-monitoring/metrics-server:
+  openshift-monitoring/monitoring-plugin:
+    links:
+      - https://redhat.atlassian.net/browse/COO-2523
+  openshift-monitoring/openshift-state-metrics:
+  openshift-monitoring/prometheus-operator:
+  openshift-monitoring/prometheus-operator-admission-webhook:
+  openshift-monitoring/thanos-querier:
+  openshift-monitoring/alertmanager-main:
+  openshift-monitoring/prometheus-k8s:
+  openshift-multus/multus-admission-controller:
+    links:
+      - https://redhat.atlassian.net/browse/CORENET-7478
+  openshift-multus/network-metrics-daemon:
+  openshift-network-diagnostics/network-check-source:
+  openshift-network-operator/network-operator:
+  openshift-oauth-apiserver/apiserver:
+  openshift-operator-controller/object-controller-controller-manager:
+  openshift-operator-controller/operator-controller-controller-manager:
+  openshift-ovn-kubernetes/daemonset/ovnkube-node:
+  openshift-ovn-kubernetes/ovnkube-control-plane:
+  openshift-route-controller-manager/route-controller-manager:
+  openshift-service-ca/service-ca:
+  openshift-service-ca-operator/service-ca-operator:
+# done
+  # openshift-kube-scheduler/staticpod/openshift-kube-scheduler:
+  #   links:
+  #     - https://redhat.atlassian.net/browse/CNTRLPLANE-4418
+  # openshift-machine-api/machine-api-operator:
+  # openshift-cluster-version/cluster-version-operator:
+  #   links:
+  #     - https://redhat.atlassian.net/browse/CNTRLPLANE-4455
+  # openshift-ingress-canary/daemonset/ingress-canary:
+  # openshift-machine-api/control-plane-machine-set-operator:
+  # openshift-machine-api/machine-api-controllers:
+

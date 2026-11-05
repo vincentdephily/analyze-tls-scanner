@@ -30,6 +30,14 @@ type Job struct {
 
 type Config struct {
 	Jobs JobList `yaml:"jobs"`
+	// Status describes known-bad components, keyed by classname. Entries may
+	// be empty: the key alone records that the component is known to fail.
+	Status map[string]Status `yaml:"status"`
+}
+
+// Status is what we know about one failing component.
+type Status struct {
+	Links []string `yaml:"links"`
 }
 
 // JobList is a `name: {job}` mapping, kept in the order the config lists it.
@@ -355,14 +363,28 @@ func runDownload(args []string) error {
 
 func runCheck(args []string) error {
 	fs := flag.NewFlagSet("check", flag.ExitOnError)
+	configPath := fs.String("config", "config.yml", "path to the config file")
 	outDir := fs.String("out", "artefacts", "directory holding the per-build artefact folders")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: check [-out dir] <build id>")
+		return fmt.Errorf("usage: check [-config file] [-out dir] <build id>")
 	}
 	buildID := fs.Arg(0)
+
+	// The config only annotates the report, so a broken one is not fatal here.
+	status := map[string]Status{}
+	haveConfig := false
+	if cfg, err := loadConfig(*configPath); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: %v (reporting without known-issue links)\n\n", err)
+	} else {
+		haveConfig = true
+		// Some keys still carry the workload type; match on the short form.
+		for class, st := range cfg.Status {
+			status[shortClassName(class)] = st
+		}
+	}
 
 	junitPath := filepath.Join(*outDir, buildID, "junit_tls_scan.xml")
 	data, err := os.ReadFile(junitPath)
@@ -374,24 +396,139 @@ func runCheck(args []string) error {
 		return fmt.Errorf("parsing %s: %w", junitPath, err)
 	}
 
+	// Group the failing cases by classname, alphabetically.
+	var classes []string
+	byClass := map[string][]TestCase{}
 	failed := 0
 	for _, tc := range suite.TestCases {
 		if len(tc.Failures) == 0 {
 			continue
 		}
 		failed++
+		class := shortClassName(tc.ClassName)
+		if _, seen := byClass[class]; !seen {
+			classes = append(classes, class)
+		}
+		byClass[class] = append(byClass[class], tc)
+	}
+	slices.Sort(classes)
 
-		fmt.Printf("%s\n", tc.Name)
-		fmt.Printf("  classname: %s\n", tc.ClassName)
-		for _, f := range tc.Failures {
-			fmt.Printf("  failure:   %s (%s)\n", f.Message, f.Type)
-			for _, line := range strings.Split(strings.TrimSpace(f.Text), "\n") {
-				fmt.Printf("    %s\n", strings.TrimSpace(line))
+	for _, class := range classes {
+		st, tracked := status[class]
+		// Teal for a component with a known issue to point at, orange for one
+		// the config lists without a ticket, red for one it does not list at
+		// all. Without a config we cannot tell tracked from untracked.
+		color := orange
+		switch {
+		case len(st.Links) > 0:
+			color = teal
+		case haveConfig && !tracked:
+			color = red
+		}
+		fmt.Println(colorize(color, class))
+		for _, link := range st.Links {
+			fmt.Printf("  %s\n", link)
+		}
+		for _, tc := range byClass[class] {
+			port, tags, desc := splitTestName(tc.Name)
+			pdt := fmt.Sprintf("%s %s%s", port, desc, tags)
+			for _, f := range tc.Failures {
+				fmt.Printf("  %s, %s (%s)\n", pdt, f.Message, f.Type)
+				prevline := ""
+				for _, line := range strings.Split(strings.TrimSpace(f.Text), "\n") {
+					line = strings.Split(line, ": ")[1]
+					if line != prevline {
+						fmt.Printf("    %s\n", strings.TrimSpace(line))
+					}
+					prevline = line
+				}
 			}
 		}
 		fmt.Println()
 	}
 
-	fmt.Printf("%d of %d test cases failed\n", failed, len(suite.TestCases))
+	// Config entries this build does not back up: either the component now
+	// passes, or the build did not scan it at all.
+	var stale []string
+	for class := range status {
+		if _, ok := byClass[class]; !ok {
+			stale = append(stale, class)
+		}
+	}
+	slices.Sort(stale)
+	for _, class := range stale {
+		fmt.Println()
+		fmt.Println(colorize(green, class))
+		for _, link := range status[class].Links {
+			fmt.Printf("  link %s\n", link)
+		}
+	}
+
+	fmt.Printf("\n%d of %d test cases failed, over %d components\n",
+		failed, len(suite.TestCases), len(classes))
 	return nil
+}
+
+// ANSI 256-colour escapes, blanked out when stdout is not a terminal so that
+// piped or redirected output stays plain text.
+const (
+	teal   = "\x1b[38;5;37m"
+	orange = "\x1b[38;5;208m"
+	green  = "\x1b[38;5;34m"
+	red    = "\x1b[38;5;196m"
+	reset  = "\x1b[0m"
+)
+
+var isTerminal = func() bool {
+	fi, err := os.Stdout.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}()
+
+func colorize(color, s string) string {
+	if !isTerminal {
+		return s
+	}
+	return color + s + reset
+}
+
+// shortClassName drops the workload type from a classname such as
+//
+//	openshift-dns/daemonset/dns-default
+//
+// leaving "openshift-dns/dns-default". Anything that does not have exactly
+// three segments is returned unchanged.
+func shortClassName(class string) string {
+	parts := strings.Split(class, "/")
+	if len(parts) != 3 {
+		return class
+	}
+	return parts[0] + "/" + parts[2]
+}
+
+// splitTestName breaks a test case name such as
+//
+//	[sig-security] ns/openshift-multus deployment/multus-admission-controller port/6443 should be PQC ready
+//
+// into its port, its tags and the "should ..." description. The namespace and
+// workload are left out: the classname this case is grouped under repeats them.
+// Anything that does not follow that shape is returned as the description.
+func splitTestName(name string) (port, tags, desc string) {
+	i := strings.Index(name, " should ")
+	if i < 0 {
+		return "", "", name
+	}
+	desc = strings.TrimSpace(name[i:])
+
+	for _, field := range strings.Fields(name[:i]) {
+		switch {
+		case strings.HasPrefix(field, "port/"):
+			port = field
+		case strings.HasPrefix(field, "["):
+			// [sig-security] is on every case; only report the rest.
+			if t := strings.ReplaceAll(field, "[sig-security]", ""); t != "" {
+				tags = " " + t
+			}
+		}
+	}
+	return port, tags, desc
 }
