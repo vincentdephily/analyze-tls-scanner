@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -11,12 +12,14 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -117,51 +120,156 @@ var errNotFound = errors.New("not published")
 // download fetches url into dir, named after the last path element of url.
 // It returns the file path, and whether the file was already present.
 func download(client *http.Client, url, dir string) (string, bool, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", false, err
-	}
 	dest := filepath.Join(dir, path.Base(url))
+	cached, err := fetch(client, url, dest, true)
+	return dest, cached, err
+}
+
+// fetch downloads url to dest, creating its parent directory. It reports
+// whether the file was already present, in which case nothing is fetched.
+//
+// guardHTML turns an HTML response into errNotFound, for the GCS browser URLs
+// that answer a missing file with a directory listing. It must be off for
+// listings that name the file explicitly, since some artefacts really are HTML.
+func fetch(client *http.Client, url, dest string, guardHTML bool) (bool, error) {
+	dir := filepath.Dir(dest)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return false, err
+	}
 	if _, err := os.Stat(dest); err == nil {
-		return dest, true, nil
+		return true, nil
 	}
 
 	resp, err := client.Get(url)
 	if err != nil {
-		return "", false, err
+		return false, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return "", false, errNotFound
+		return false, errNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", false, fmt.Errorf("GET %s: %s", url, resp.Status)
+		return false, fmt.Errorf("GET %s: %s", url, resp.Status)
 	}
 	// A build that never published the artefact still answers 200, with the
 	// GCS browser's HTML directory listing instead of the file. Without this
 	// check that page would be cached under the artefact's name.
-	if ct := resp.Header.Get("Content-Type"); strings.HasPrefix(ct, "text/html") {
-		return "", false, errNotFound
+	if guardHTML && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") {
+		return false, errNotFound
 	}
 
 	// Write to a temporary file first so an interrupted run does not leave a
 	// truncated artefact behind that the next run would treat as complete.
 	tmp, err := os.CreateTemp(dir, ".download-*")
 	if err != nil {
-		return "", false, err
+		return false, err
 	}
 	defer os.Remove(tmp.Name())
 
 	if _, err := io.Copy(tmp, resp.Body); err != nil {
 		tmp.Close()
-		return "", false, err
+		return false, err
 	}
 	if err := tmp.Close(); err != nil {
-		return "", false, err
+		return false, err
 	}
-	if err := os.Rename(tmp.Name(), dest); err != nil {
-		return "", false, err
+	return false, os.Rename(tmp.Name(), dest)
+}
+
+// Object is one file of a build, as named by the GCS listing API.
+type Object struct {
+	Name string `json:"name"` // full object name, including the run prefix
+	Size int64  `json:"size,string"`
+}
+
+// URL is where the object itself is served from.
+func (o Object) URL(bucket string) string {
+	u := url.URL{Scheme: "https", Host: "storage.googleapis.com", Path: "/" + bucket + "/" + o.Name}
+	return u.String()
+}
+
+// runPrefix locates one build of a job in GCS, deriving the bucket and object
+// prefix from the job-history URL:
+//
+//	https://prow.ci.openshift.org/job-history/gs/<bucket>/<path>
+//
+// yields bucket, and "<path>/<id>/" as the prefix holding that build's files.
+func runPrefix(historyURL, id string) (bucket, prefix string, err error) {
+	const marker = "/job-history/gs/"
+	i := strings.Index(historyURL, marker)
+	if i < 0 {
+		return "", "", fmt.Errorf("cannot read a bucket from history URL %s", historyURL)
 	}
-	return dest, false, nil
+	bucket, jobPath, ok := strings.Cut(strings.Trim(historyURL[i+len(marker):], "/"), "/")
+	if !ok || bucket == "" || jobPath == "" {
+		return "", "", fmt.Errorf("cannot read a bucket and path from history URL %s", historyURL)
+	}
+	return bucket, jobPath + "/" + id + "/", nil
+}
+
+// listObjects returns every object under prefix, following the API's paging.
+// An empty result means the build published nothing there, not an error.
+func listObjects(client *http.Client, bucket, prefix string) ([]Object, error) {
+	var objects []Object
+	endpoint := "https://storage.googleapis.com/storage/v1/b/" + url.PathEscape(bucket) + "/o"
+	token := ""
+	for {
+		q := url.Values{
+			"prefix": {prefix},
+			// Only the two fields we use; the full listing is far larger.
+			"fields":     {"items(name,size),nextPageToken"},
+			"maxResults": {"1000"},
+		}
+		if token != "" {
+			q.Set("pageToken", token)
+		}
+		listURL := endpoint + "?" + q.Encode()
+
+		resp, err := client.Get(listURL)
+		if err != nil {
+			return nil, err
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("GET %s: %s", listURL, resp.Status)
+		}
+
+		var page struct {
+			Items         []Object `json:"items"`
+			NextPageToken string   `json:"nextPageToken"`
+		}
+		if err := json.Unmarshal(body, &page); err != nil {
+			return nil, fmt.Errorf("parsing listing of %s: %w", prefix, err)
+		}
+		objects = append(objects, page.Items...)
+
+		if page.NextPageToken == "" {
+			return objects, nil
+		}
+		token = page.NextPageToken
+	}
+}
+
+// relPath is the path of an object below its run prefix, vetted for writing
+// under a local directory. Object names come from the server, so a name that
+// would climb out of the output directory is rejected rather than cleaned.
+func relPath(name, prefix string) (string, error) {
+	rel := strings.TrimPrefix(name, prefix)
+	if rel == "" || strings.HasSuffix(rel, "/") {
+		// A directory placeholder, with no content to write.
+		return "", nil
+	}
+	if rel == name {
+		return "", fmt.Errorf("object %q is not under %q", name, prefix)
+	}
+	if path.IsAbs(rel) || path.Clean(rel) != rel || strings.HasPrefix(rel, "../") {
+		return "", fmt.Errorf("unsafe object name %q", name)
+	}
+	return rel, nil
 }
 
 // TestSuite is the subset of a junit_tls_scan.xml that `check` looks at.
@@ -251,7 +359,7 @@ func commands() []command {
 	return []command{
 		{
 			name:    "download",
-			summary: "fetch the latest build of each job and download its artefact",
+			summary: "download each job's artefacts, or every file of one run id",
 			run:     runDownload,
 		},
 		{
@@ -295,14 +403,45 @@ func main() {
 func runDownload(args []string) error {
 	fs := flag.NewFlagSet("download", flag.ExitOnError)
 	configPath := fs.String("config", "config.yml", "path to the config file")
-	outDir := fs.String("out", "artefacts", "directory holding the per-build artefact folders")
+	outDir := fs.String("out", "", `output directory (default "results", or "artefacts" with a run id)`)
+	maxSize := fs.Int64("max-size", 50, "with a run id, skip files larger than this many MiB (0 for no limit)")
+	fs.Usage = func() {
+		fmt.Fprint(os.Stderr, `usage: download [flags] [run id]
+
+Without a run id, fetch the latest builds of every job in the config and
+download the scanner artefacts of each into results/<build id>/.
+
+With a run id, mirror every file that run published into artefacts/<run id>/,
+keeping the layout they have in GCS.
+
+flags:
+`)
+		fs.PrintDefaults()
+	}
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() > 1 {
+		fs.Usage()
+		return fmt.Errorf("download takes at most one run id, got %d arguments", fs.NArg())
+	}
+	runID := fs.Arg(0)
+	if *outDir == "" {
+		// A run id pulls down the whole run, so it gets its own directory
+		// rather than mixing into the curated per-build folders.
+		*outDir = "results"
+		if runID != "" {
+			*outDir = "artefacts"
+		}
 	}
 
 	cfg, err := loadConfig(*configPath)
 	if err != nil {
 		return err
+	}
+
+	if runID != "" {
+		return downloadRun(cfg, runID, *outDir, *maxSize<<20)
 	}
 
 	client := &http.Client{Timeout: 30 * time.Second}
@@ -361,10 +500,146 @@ func runDownload(args []string) error {
 	return nil
 }
 
+// downloadWorkers bounds how many files are fetched at once, and so how hard
+// this leans on the public GCS endpoint.
+const downloadWorkers = 8
+
+// downloadRun mirrors every file one build published into outDir/<runID>,
+// keeping the layout GCS holds them in. maxSize, in bytes, leaves anything
+// bigger behind: a run's must-gather tarball alone can run to hundreds of MiB.
+func downloadRun(cfg *Config, runID, outDir string, maxSize int64) error {
+	// Whole artefacts are far bigger than the two files the default mode
+	// fetches, so they need more than that mode's 30 second budget.
+	client := &http.Client{Timeout: 10 * time.Minute}
+
+	// The id alone does not say which job ran it, so ask each in turn.
+	var (
+		objects []Object
+		bucket  string
+		prefix  string
+		job     string
+	)
+	for _, j := range cfg.Jobs {
+		b, p, err := runPrefix(j.History, runID)
+		if err != nil {
+			return err
+		}
+		objs, err := listObjects(client, b, p)
+		if err != nil {
+			return err
+		}
+		if len(objs) > 0 {
+			objects, bucket, prefix, job = objs, b, p, j.Name
+			break
+		}
+	}
+	if len(objects) == 0 {
+		return fmt.Errorf("no files published under run id %s by any job in the config", runID)
+	}
+
+	var total int64
+	for _, o := range objects {
+		total += o.Size
+	}
+	dir := filepath.Join(outDir, runID)
+	fmt.Printf("%s %s: %d files, %s -> %s\n\n", job, runID, len(objects), humanSize(total), dir)
+
+	// Largest first: the files worth skipping show up before a long tail of
+	// small ones, so an interrupted run is easy to read.
+	objects = slices.SortedFunc(slices.Values(objects), func(a, b Object) int {
+		return cmp.Compare(b.Size, a.Size)
+	})
+
+	// A run holds thousands of small files, so fetching them one at a time is
+	// all round trip. A few workers take the same listing in parallel; they
+	// share the counters and stdout, hence the lock.
+	var (
+		mu                   sync.Mutex
+		got, cached, skipped int
+		gotBytes             int64
+		failed               bool
+	)
+	queue := make(chan Object)
+	var wg sync.WaitGroup
+	for range downloadWorkers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for obj := range queue {
+				rel, err := relPath(obj.Name, prefix)
+				if err != nil {
+					mu.Lock()
+					fmt.Fprintf(os.Stderr, "%s: %v\n", runID, err)
+					failed = true
+					mu.Unlock()
+					continue
+				}
+				if rel == "" {
+					continue
+				}
+				if maxSize > 0 && obj.Size > maxSize {
+					mu.Lock()
+					fmt.Printf("  skip %9s  %s\n", humanSize(obj.Size), rel)
+					skipped++
+					mu.Unlock()
+					continue
+				}
+
+				dest := filepath.Join(dir, filepath.FromSlash(rel))
+				// The listing names the file, so HTML here is a real artefact.
+				wasCached, err := fetch(client, obj.URL(bucket), dest, false)
+
+				mu.Lock()
+				switch {
+				case err != nil:
+					fmt.Fprintf(os.Stderr, "%s %s: %v\n", runID, rel, err)
+					failed = true
+				case wasCached:
+					cached++
+				default:
+					fmt.Printf("  %14s  %s\n", humanSize(obj.Size), rel)
+					got++
+					gotBytes += obj.Size
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	for _, obj := range objects {
+		queue <- obj
+	}
+	close(queue)
+	wg.Wait()
+
+	fmt.Printf("\n%d downloaded (%s), %d already present", got, humanSize(gotBytes), cached)
+	if maxSize > 0 {
+		fmt.Printf(", %d skipped over %s", skipped, humanSize(maxSize))
+	}
+	fmt.Println()
+	if failed {
+		return fmt.Errorf("one or more files failed")
+	}
+	return nil
+}
+
+// humanSize renders a byte count in the largest unit that keeps it under 1024.
+func humanSize(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for v := n / unit; v >= unit; v /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
 func runCheck(args []string) error {
 	fs := flag.NewFlagSet("check", flag.ExitOnError)
 	configPath := fs.String("config", "config.yml", "path to the config file")
-	outDir := fs.String("out", "artefacts", "directory holding the per-build artefact folders")
+	outDir := fs.String("out", "results", "directory holding the per-build artefact folders")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
