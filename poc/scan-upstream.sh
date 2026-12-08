@@ -29,16 +29,27 @@ docker run --rm "$IMAGE" -version 2>&1 | sed 's/^/  /'
 go build -o ./tlspoc .
 SRV_LOG=$(mktemp -t tlspoc-server.XXXXXX)
 trap 'kill "${SRV_PID:-}" 2>/dev/null || true; rm -f "$SRV_LOG"' EXIT
-./tlspoc >"$SRV_LOG" 2>&1 &
+GODEBUG=tlsmlkem=0 ./tlspoc >"$SRV_LOG" 2>&1 &
 SRV_PID=$!
 for _ in $(seq 100); do grep -q READY "$SRV_LOG" && break; sleep 0.05; done
+
+# tlspoc prints one "<port> <name>" line per endpoint, then READY. Those lines
+# are the single source of truth for what to scan and how to label it, so the
+# port list only has to be edited in main.go.
+BANNER=$(grep -n '^READY$' "$SRV_LOG" | head -1 | cut -d: -f1)
+if [[ -z $BANNER ]]; then
+  echo "tlspoc never printed READY:" >&2
+  cat "$SRV_LOG" >&2
+  exit 1
+fi
+ENDPOINTS=$(head -n "$((BANNER - 1))" "$SRV_LOG")
+TARGETS=$(awk '{printf "%s127.0.0.1:%s", (NR > 1 ? "," : ""), $1}' <<<"$ENDPOINTS")
+
 echo
 echo "== targets =="
-grep -v READY "$SRV_LOG"
-BANNER=$(wc -l <"$SRV_LOG")
+echo "$ENDPOINTS"
 
 rm -rf "$OUT"; mkdir -p "$OUT"
-TARGETS=127.0.0.1:18443,127.0.0.1:18444,127.0.0.1:18445,127.0.0.1:18446,127.0.0.1:18447
 
 echo
 echo "== running the real scanner =="
@@ -56,11 +67,12 @@ docker run --rm --network=host -v "$OUT:/out:z" "$IMAGE" \
 
 echo
 echo "== scanner verdict per port =="
-python3 -I - "$OUT" <<'PY'
+python3 -I - "$OUT" "$ENDPOINTS" <<'PY'
 import csv, os, sys, xml.etree.ElementTree as ET
 out = sys.argv[1]
-label = {18443: "default-groups", 18444: "pqc-only", 18445: "unnegotiable",
-         18446: "classic-only", 18447: "plaintext"}
+# "<port> <name>" per line, straight from tlspoc's banner.
+label = {int(p): n for p, n in
+         (l.split(None, 1) for l in sys.argv[2].splitlines() if l.strip())}
 with open(os.path.join(out, "results.csv")) as f:
     rows = sorted(csv.DictReader(f), key=lambda r: int(r["Port"]))
 print("  %-6s %-15s %-14s %-45s %s" % ("PORT", "WHAT IT IS", "STATUS", "REASON", "TLS VERSION"))

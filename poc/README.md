@@ -1,7 +1,6 @@
 # PoC: the scanner's "Port open but no TLS detected" hides a dead TLS port
 
-Confirmed against the real scanner, not a reimplementation:
-`openshift/tls-scanner` at `df6f8d4` (main), built from its own
+Confirmed against `openshift/tls-scanner` at `df6f8d4`, built from its own
 `Dockerfile.local` and run in a container with its bundled testssl.sh 3.2.2.
 
 ```sh
@@ -9,43 +8,45 @@ Confirmed against the real scanner, not a reimplementation:
 ./scan-upstream.sh rebuild  # force a rebuild of the scanner image
 ```
 
-`tlspoc` (this directory's `main.go`) is just the five servers; everything that
-produces a verdict is the upstream scanner.
+Or manually, just the scan engine on a specific port:
+
+```sh
+GODEBUG=tlsmlkem=0 ./tlspoc
+docker run --network=host --rm -it ghcr.io/testssl/testssl.sh 127.0.0.1:18445
+```
 
 ## The endpoints
 
-Five servers on 127.0.0.1 whose TLS config we control:
+`tlspoc` (`main.go`) serves tls with different groups configs, to be scanned by the upstream scanner.
 
-| Port | Config | Stands for |
+As a twist and to replicate the original failure mode, `tlspoc` is run with `GODEBUG=tlsmlkem=0`. This has the effect of filtering out `ML-KEM` groups, potentially resulting in a completely empty group list.
+
+| Port | Name | Info |
 |---|---|---|
-| 18443 | no `CurvePreferences` | component with no curve flag rendered |
-| 18444 | `[X25519MLKEM768]` | correctly plumbed `--tls-curve-preferences=4588` |
-| 18445 | `[CurveID(0xfe01)]` — unimplemented | **multus webhook: flag set to a group the binary does not implement** |
-| 18446 | `[P-256,P-384,P-521,X25519]` | pre-1.24 binary serving its defaults |
-| 18447 | plaintext HTTP | control: genuinely not a TLS port |
-
-18445 uses an unassigned group id rather than 4588 so the "my crypto stack has
-never heard of this id" state reproduces on any Go, including the 1.26 you are
-probably building with. Inside `crypto/tls` the effect is identical: the
-configured list intersects the implemented list to nothing.
+| 18443 | default | Should connect but lack `X25519MLKEM768` |
+| 18444 | tlsref-modern | Should connect but lack `X25519MLKEM768` |
+| 18445 | pqc-only | Should fail to connect because no group are available |
+| 18446 | private | Should fail to connect because that group is not implemented |
 
 ## What the real scanner reports
 
 ```
-PORT   WHAT IT IS      STATUS    REASON                         TLS VERSION
-18443  default-groups  OK        TLS scan successful            TLSv1.3
-18444  pqc-only        OK        TLS scan successful            TLSv1.3
-18445  unnegotiable    NO_TLS    Port open but no TLS detected  N/A
-18446  classic-only    OK        TLS scan successful            TLSv1.3
-18447  plaintext       NO_TLS    Port open but no TLS detected  N/A
+== scanner verdict per port ==
+  PORT   WHAT IT IS      STATUS         REASON                                        TLS VERSION
+  18443  default         OK             TLS scan successful                           TLSv1.3
+  18444  tlsref-modern   OK             TLS scan successful                           TLSv1.3
+  18445  pqc-only        NO_TLS         Port open but no TLS detected                 N/A
+  18446  private         NO_TLS         Port open but no TLS detected                 N/A
 
-junit: tests=10 failures=3 skipped=4
-  18445 unnegotiable  pqc     SKIP  Port open but no TLS detected
-  18445 unnegotiable  groups  SKIP  Port open but no TLS detected
-  18447 plaintext     pqc     SKIP  Port open but no TLS detected
-  18447 plaintext     groups  SKIP  Port open but no TLS detected
-  18446 classic-only  pqc     FAIL  PQC: ML-KEM not supported
-  18446 classic-only  groups  FAIL  observed groups [prime256v1, secp384r1, secp521r1, X25519]
+== junit ==
+  18443  default         pqc     FAIL  TLS Compliance Failed pod 127.0.0.1 (127.0.0.1:18443): PQC: ML-KEM not supported (no x25519mlke
+  18444  tlsref-modern   pqc     FAIL  TLS Compliance Failed pod 127.0.0.1 (127.0.0.1:18444): PQC: ML-KEM not supported (no x25519mlke
+  18445  pqc-only        pqc     SKIP  pod 127.0.0.1 (127.0.0.1:18445): Port open but no TLS detected
+  18446  private         pqc     SKIP  pod 127.0.0.1 (127.0.0.1:18446): Port open but no TLS detected
+  18443  default         groups  FAIL  TLS Groups Check Failed pod 127.0.0.1 (127.0.0.1:18443): observed groups [prime256v1, secp384r1
+  18444  tlsref-modern   groups  FAIL  TLS Groups Check Failed pod 127.0.0.1 (127.0.0.1:18444): observed groups [prime256v1, secp384r1
+  18445  pqc-only        groups  SKIP  pod 127.0.0.1 (127.0.0.1:18445): Port open but no TLS detected
+  18446  private         groups  SKIP  pod 127.0.0.1 (127.0.0.1:18446): Port open but no TLS detected
 ```
 
 A TLS endpoint that refuses every key exchange gets byte-identical treatment to
@@ -99,11 +100,6 @@ TLS, and the result should be a failure — "TLS endpoint negotiates zero groups
 — not a skip. Everything else keeps today's `NO_TLS`. Roughly 20 lines next to
 the check in `scanner.go`, no testssl change needed.
 
-Unrelated but noticed while reading: the README documents `MTLS_REQUIRED`,
-`FILTERED`, `CLOSED`, `TIMEOUT` and `ERROR` statuses that no longer exist in
-`internal/scanner/types.go` — the only statuses the code can emit are `OK`,
-`NO_TLS`, `LOCALHOST_ONLY`, `NO_PORTS` and `PROBE_PORT`.
-
 ## Where this bites in the real runs
 
 In build `2128263382480982016`,
@@ -111,7 +107,10 @@ In build `2128263382480982016`,
 case:
 
 - the webhook got `--tls-curve-preferences=4588` (see `deployments.json`)
-- the binary predates Go 1.24, so 4588 is not a group it implements
+- its image is built by a `Dockerfile.openshift` that sets `ENV GO111MODULE=off`,
+  so the build runs in GOPATH mode, `go.mod`'s `go 1.26.0` line is never read,
+  and the binary inherits the pre-1.24 GODEBUG baseline — `tlsmlkem=0`. The
+  toolchain is Go 1.26 and ML-KEM is still off, in both directions
 - the junit records `SKIP — Port open but no TLS detected`
 - meanwhile `kube-apiserver-operator` logs `remote error: tls: handshake
   failure` against `multus-admission-controller.openshift-multus.svc:443` and
@@ -121,14 +120,24 @@ case:
 So the `multus-validating-config.k8s.io` validating webhook is down for the
 whole run and the scanner's verdict is "skipped". In the previous profile
 (`2118115376393883648`, SecP384r1MLKEM1024) the same port was a FAIL —
-`PQC: ML-KEM not supported` — because the binary still answered on classic
-curves. Port 18446 reproduces that older verdict exactly. Fixing the plumbing
-made the finding quieter.
+`PQC: ML-KEM not supported`, observed groups `prime256v1, secp384r1, secp521r1,
+X25519`, which is exactly Go's default list with ML-KEM removed. Port 18446
+reproduces that older verdict. Adding the flag to a binary that cannot honour
+it turned a FAIL into a SKIP.
+
+The curve flag passes validation on startup because
+`component-base/cli/flag/curves_flag.go` only checks `CurveID.String()`, a
+static table that names 4588 whatever GODEBUG says. The group is dropped later,
+at handshake time. So the process starts clean and then refuses everyone.
 
 ## Side results worth keeping
 
-The other half of the multus symptom is the pre-1.24 *client* being rejected by
-a strict server. Against 18444, offering only classic groups:
+The other half of the multus symptom is the same binary's *client* — plain
+`clientcmd.BuildConfigFromFlags`, no TLS tuning anywhere — being rejected by
+the apiserver, which this profile restricts to 4588 (`kubeapiserver.json`,
+`observedConfig.servingInfo.curvePreferences: [4588]`). `tlsmlkem=0` applies to
+the whole process, so its ClientHello carries no ML-KEM either. Against 18444,
+offering only classic groups:
 
 ```
 $ openssl s_client -connect 127.0.0.1:18444 -groups P-256:P-384:P-521:X25519 </dev/null
